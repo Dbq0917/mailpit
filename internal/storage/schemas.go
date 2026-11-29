@@ -7,12 +7,14 @@ import (
 	"embed"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"path"
 	"sort"
 	"strings"
 	"text/template"
 
+	"github.com/axllent/mailpit/config"
 	"github.com/axllent/mailpit/internal/logger"
 	"github.com/axllent/semver"
 	"github.com/leporo/sqlf"
@@ -79,7 +81,8 @@ func dbApplySchemas() error {
 	temp := template.New("")
 	temp.Funcs(
 		template.FuncMap{
-			"tenant": tenant,
+			"tenant":                tenant,
+			"deduplicateMessageIDs": deduplicateMessageIDsSQL,
 		},
 	)
 
@@ -164,6 +167,108 @@ func dbApplySchemas() error {
 	}
 
 	return nil
+}
+
+// deduplicateMessageIDsSQL keeps the oldest message for each non-empty Message-ID,
+// copies the tags of the removed messages to it, and deletes their message data.
+// Messages without a Message-ID are not touched.
+func deduplicateMessageIDsSQL() string {
+	mailbox := tenant("mailbox")
+	mailboxData := tenant("mailbox_data")
+	messageTags := tenant("message_tags")
+
+	return fmt.Sprintf(`
+INSERT INTO %[3]s (ID, TagID)
+SELECT k.ID, dt.TagID
+FROM %[1]s AS k
+JOIN %[1]s AS d
+	ON d.MessageID = k.MessageID
+	AND d.MessageID <> ''
+	AND d.rowid > k.rowid
+	AND k.rowid = (
+		SELECT MIN(f.rowid)
+		FROM %[1]s AS f
+		WHERE f.MessageID = d.MessageID
+	)
+JOIN %[3]s AS dt ON dt.ID = d.ID
+WHERE NOT EXISTS (
+	SELECT 1
+	FROM %[3]s AS e
+	WHERE e.ID = k.ID
+		AND e.TagID = dt.TagID
+);
+
+DELETE FROM %[2]s
+WHERE ID IN (
+	SELECT d.ID
+	FROM %[1]s AS d
+	JOIN %[1]s AS k
+		ON k.MessageID = d.MessageID
+		AND k.MessageID <> ''
+		AND k.rowid < d.rowid
+);
+
+DELETE FROM %[3]s
+WHERE ID IN (
+	SELECT d.ID
+	FROM %[1]s AS d
+	JOIN %[1]s AS k
+		ON k.MessageID = d.MessageID
+		AND k.MessageID <> ''
+		AND k.rowid < d.rowid
+);
+
+DELETE FROM %[1]s
+WHERE ID IN (
+	SELECT d.ID
+	FROM %[1]s AS d
+	JOIN %[1]s AS k
+		ON k.MessageID = d.MessageID
+		AND k.MessageID <> ''
+		AND k.rowid < d.rowid
+);
+`, mailbox, mailboxData, messageTags)
+}
+
+// ensureMessageIDUniqueIndex enables database enforcement of duplicate Message-IDs
+// only while the ignore-duplicate-ids option is enabled. If duplicate Message-IDs were
+// stored while it was disabled, they are merged before the unique index is created.
+func ensureMessageIDUniqueIndex() error {
+	indexName := tenant("idx_message_id_unique")
+
+	if !config.IgnoreDuplicateIDs {
+		_, err := db.Exec(`DROP INDEX IF EXISTS ` + indexName)
+		return err
+	}
+
+	var indexSQL sql.NullString
+	err := db.QueryRow(`SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?`, indexName).Scan(&indexSQL)
+	if err == nil && strings.Contains(strings.ToUpper(indexSQL.String), "UNIQUE") {
+		return nil
+	}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+
+	tx, err := db.BeginTx(context.Background(), nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.Exec(deduplicateMessageIDsSQL()); err != nil {
+		return err
+	}
+
+	if _, err := tx.Exec(`DROP INDEX IF EXISTS ` + indexName); err != nil {
+		return err
+	}
+
+	if _, err := tx.Exec(`CREATE UNIQUE INDEX ` + indexName + ` ON ` + tenant("mailbox") + ` (MessageID) WHERE MessageID <> ''`); err != nil {
+		return err
+	}
+
+	return tx.Commit()
 }
 
 // These functions are used to migrate data formats/structure on startup.

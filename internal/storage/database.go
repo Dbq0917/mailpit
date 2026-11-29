@@ -213,6 +213,10 @@ func InitDB() error {
 		return err
 	}
 
+	if err := ensureMessageIDUniqueIndex(); err != nil {
+		return err
+	}
+
 	LoadTagFilters()
 
 	dbLastAction.touch()
@@ -334,16 +338,4 @@ func DbSize() uint64 {
 	}
 
 	return uint64(total.Float64)
-}
-
-// MessageIDExists checks whether a Message-ID exists in the DB
-func MessageIDExists(id string) bool {
-	var total int
-
-	_ = sqlf.From(tenant("mailbox")).
-		Select("COUNT(*)").To(&total).
-		Where("MessageID = ?", id).
-		QueryRowAndClose(context.TODO(), db)
-
-	return total != 0
 }

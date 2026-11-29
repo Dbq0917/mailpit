@@ -102,16 +102,34 @@ func Store(body *[]byte, username *string) (string, error) {
 	inline := len(env.Inlines)
 	attachments := len(env.Attachments)
 
-	sql := fmt.Sprintf(`INSERT INTO %s
+	insert := "INSERT"
+	if config.IgnoreDuplicateIDs && messageID != "" {
+		// The partial unique index on MessageID decides atomically whether this is a duplicate.
+		// Do not check first: another connection can insert the same Message-ID in between.
+		insert += " OR IGNORE"
+	}
+
+	sql := fmt.Sprintf(`%s INTO %s
     	(Created, ID, MessageID, Subject, Metadata, Size, Inline, Attachments, SearchText, MetaSearchText, Read, Snippet)
 	    VALUES(?,?,?,?,?,?,?,?,?,?,0,?)`,
+		insert,
 		tenant("mailbox"),
 	) // #nosec
 
 	// insert mail summary data
-	_, err = tx.Exec(sql, created.UnixMilli(), id, messageID, subject, string(summaryJSON), size, inline, attachments, searchText, metaSearchText, snippet)
+	result, err := tx.Exec(sql, created.UnixMilli(), id, messageID, subject, string(summaryJSON), size, inline, attachments, searchText, metaSearchText, snippet)
 	if err != nil {
 		return "", err
+	}
+	if config.IgnoreDuplicateIDs && messageID != "" {
+		inserted, err := result.RowsAffected()
+		if err != nil {
+			return "", err
+		}
+		if inserted == 0 {
+			logger.Log().Debugf("[db] duplicate message found, ignoring %s", messageID)
+			return "", nil
+		}
 	}
 
 	if config.Compression > 0 {

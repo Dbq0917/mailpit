@@ -84,12 +84,6 @@ func SaveToDatabase(origin net.Addr, from string, to []string, data []byte, smtp
 		messageID = shortuuid.New() + "@mailpit"
 		// add unique ID
 		data = append([]byte("Message-ID: <"+messageID+">\r\n"), data...)
-	} else if config.IgnoreDuplicateIDs {
-		if storage.MessageIDExists(messageID) {
-			logger.Log().Debugf("[smtpd] duplicate message found, ignoring %s", messageID)
-			stats.LogSMTPIgnored()
-			return "", nil
-		}
 	}
 
 	// if enabled, this may conditionally relay the email through to the preconfigured smtp server
@@ -157,6 +151,11 @@ func SaveToDatabase(origin net.Addr, from string, to []string, data []byte, smtp
 	if err != nil {
 		logger.Log().Errorf("[db] error storing message: %s", err.Error())
 		return "", err
+	}
+
+	if config.IgnoreDuplicateIDs && messageID != "" && id == "" {
+		stats.LogSMTPIgnored()
+		return "", nil
 	}
 
 	stats.LogSMTPAccepted(len(data))
