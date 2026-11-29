@@ -32,6 +32,13 @@ import (
 // The username is the authentication username of either the SMTP or HTTP client (blank for none).
 // Returns the database ID of the saved message.
 func Store(body *[]byte, username *string) (string, error) {
+	return StoreWithDeliveries(body, username, nil)
+}
+
+// StoreWithDeliveries saves an email and registers its deliveries in the same
+// transaction. A delivery is only run after the message has been committed, so
+// an upstream failure can never turn an accepted message into a local failure.
+func StoreWithDeliveries(body *[]byte, username *string, deliveries []Delivery) (string, error) {
 	// Parse message body with enmime
 	env, err := storeParser.ReadEnvelope(bytes.NewReader(*body))
 	if err != nil {
@@ -133,6 +140,13 @@ func Store(body *[]byte, username *string) (string, error) {
 
 	if err != nil {
 		return "", err
+	}
+
+	for _, delivery := range deliveries {
+		delivery.MessageID = id
+		if err := enqueueDelivery(tx, delivery); err != nil {
+			return "", err
+		}
 	}
 
 	if err := tx.Commit(); err != nil {

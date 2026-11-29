@@ -28,6 +28,9 @@ var (
 
 	warningResponse = regexp.MustCompile(`^4\d\d `)
 	errorResponse   = regexp.MustCompile(`^5\d\d `)
+
+	// storeMessage is a variable so tests can inject a storage failure.
+	storeMessage = storage.StoreWithDeliveries
 )
 
 // MailHandler handles the incoming message to store in the database
@@ -92,38 +95,6 @@ func SaveToDatabase(origin net.Addr, from string, to []string, data []byte, smtp
 		}
 	}
 
-	// if enabled, this may conditionally relay the email through to the preconfigured smtp server
-	if relayErr := autoRelayMessage(from, to, &data); relayErr != nil {
-		logger.Log().Error(relayErr.Error())
-
-		if config.SMTPRelayConfig.ForwardSMTPErrors {
-			for {
-				unwrappedErr := errors.Unwrap(relayErr)
-				if unwrappedErr == nil {
-					break
-				}
-				relayErr = unwrappedErr
-			}
-			return "", relayErr
-		}
-	}
-
-	// if enabled, this will forward a copy to preconfigured addresses
-	if forwardErr := autoForwardMessage(from, &data); forwardErr != nil {
-		logger.Log().Error(forwardErr.Error())
-
-		if config.SMTPForwardConfig.ForwardSMTPErrors {
-			for {
-				unwrappedErr := errors.Unwrap(forwardErr)
-				if unwrappedErr == nil {
-					break
-				}
-				forwardErr = unwrappedErr
-			}
-			return "", forwardErr
-		}
-	}
-
 	// build array of all addresses in the header to compare to the []to array
 	emails, hasBccHeader := scanAddressesInHeader(msg.Header)
 
@@ -153,10 +124,16 @@ func SaveToDatabase(origin net.Addr, from string, to []string, data []byte, smtp
 		logger.Log().Debugf("[smtpd] added missing addresses to Bcc header: %s", strings.Join(missingAddresses, ", "))
 	}
 
-	id, err := storeWithinBudget(&data, smtpUser)
+	deliveries := deliveriesFor(messageID, from, to)
+
+	id, err := storeWithinBudget(&data, smtpUser, deliveries...)
 	if err != nil {
 		logger.Log().Errorf("[db] error storing message: %s", err.Error())
 		return "", err
+	}
+
+	if len(deliveries) > 0 {
+		wakeDeliveryWorker()
 	}
 
 	stats.LogSMTPAccepted(len(data))
@@ -167,6 +144,33 @@ func SaveToDatabase(origin net.Addr, from string, to []string, data []byte, smtp
 	logger.Log().Debugf("[smtpd] received (%s) from:%s subject:%q", cleanIP(origin), from, subject)
 
 	return id, err
+}
+
+// deliveriesFor registers outbound copies to be sent only after the message is
+// stored. The Message-ID is the idempotency key: a retry of the same message
+// cannot create another outbound copy, even after the first one was delivered.
+func deliveriesFor(messageID, from string, to []string) []storage.Delivery {
+	deliveries := []storage.Delivery{}
+
+	if relayTo := autoRelayTargets(to); len(relayTo) > 0 {
+		deliveries = append(deliveries, storage.Delivery{
+			IdempotencyKey: storage.DeliveryRelay + ":" + messageID,
+			Kind:           storage.DeliveryRelay,
+			Sender:         from,
+			Recipients:     relayTo,
+		})
+	}
+
+	if forwardTo := autoForwardTargets(); len(forwardTo) > 0 {
+		deliveries = append(deliveries, storage.Delivery{
+			IdempotencyKey: storage.DeliveryForward + ":" + messageID,
+			Kind:           storage.DeliveryForward,
+			Sender:         from,
+			Recipients:     forwardTo,
+		})
+	}
+
+	return deliveries
 }
 
 // ingestBudgetBytes is how many bytes of messages are parsed, indexed, compressed and stored at the same
@@ -190,7 +194,7 @@ var (
 
 // storeWithinBudget stores the message when there is room for it in the budget, waiting for its turn if
 // there is not. The sender is told to try again later (a temporary failure) if it waits too long.
-func storeWithinBudget(data *[]byte, smtpUser *string) (string, error) {
+func storeWithinBudget(data *[]byte, smtpUser *string, deliveries ...storage.Delivery) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), ingestWait)
 	defer cancel()
 
@@ -202,7 +206,7 @@ func storeWithinBudget(data *[]byte, smtpUser *string) (string, error) {
 	}
 	defer release()
 
-	return storage.Store(data, smtpUser)
+	return storeMessage(data, smtpUser, deliveries)
 }
 
 // maxReasonLength is the longest reason (from the error of the parser) which is sent to the client.
@@ -273,6 +277,8 @@ func handlerRcpt(remoteAddr net.Addr, from string, to string) bool {
 
 // Listen starts the SMTPD server
 func Listen() error {
+	startDeliveryWorker()
+
 	if config.SMTPAuthAllowInsecure {
 		if auth.SMTPCredentials != nil {
 			logger.Log().Info("[smtpd] enabling login authentication (insecure)")

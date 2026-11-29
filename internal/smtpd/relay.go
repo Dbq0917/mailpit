@@ -41,8 +41,9 @@ func parseRelayRecipients(to []string) []relayRecipient {
 	return recipients
 }
 
-// Wrapper to auto relay messages if configured
-func autoRelayMessage(from string, received []string, data *[]byte) error {
+// autoRelayTargets returns the recipients an incoming message should be
+// auto-relayed to, after applying the block list and matching expression.
+func autoRelayTargets(received []string) []string {
 	recipients := parseRelayRecipients(received)
 
 	if config.SMTPRelayConfig.BlockedRecipientsRegexp != nil {
@@ -68,35 +69,38 @@ func autoRelayMessage(from string, received []string, data *[]byte) error {
 	}
 
 	if config.SMTPRelayAll {
-		if err := Relay(from, to, *data); err != nil {
-			return errors.WithMessage(err, "[relay] error")
-		}
-
-		logger.Log().Debugf(
-			"[relay] sent message to %s from %s via %s:%d",
-			strings.Join(to, ", "), from, config.SMTPRelayConfig.Host, config.SMTPRelayConfig.Port,
-		)
-	} else if config.SMTPRelayMatchingRegexp != nil {
-		filtered := []string{}
-		for _, r := range recipients {
-			if config.SMTPRelayMatchingRegexp.MatchString(r.match) {
-				filtered = append(filtered, r.send)
-			}
-		}
-
-		if len(filtered) == 0 {
-			return nil
-		}
-
-		if err := Relay(from, filtered, *data); err != nil {
-			return errors.WithMessage(err, "[relay] error")
-		}
-
-		logger.Log().Debugf(
-			"[relay] auto-relay message to %s from %s via %s:%d",
-			strings.Join(filtered, ", "), from, config.SMTPRelayConfig.Host, config.SMTPRelayConfig.Port,
-		)
+		return to
 	}
+
+	if config.SMTPRelayMatchingRegexp == nil {
+		return nil
+	}
+
+	filtered := []string{}
+	for _, r := range recipients {
+		if config.SMTPRelayMatchingRegexp.MatchString(r.match) {
+			filtered = append(filtered, r.send)
+		}
+	}
+
+	return filtered
+}
+
+// Wrapper to auto relay messages if configured
+func autoRelayMessage(from string, received []string, data *[]byte) error {
+	to := autoRelayTargets(received)
+	if len(to) == 0 {
+		return nil
+	}
+
+	if err := Relay(from, to, *data); err != nil {
+		return errors.WithMessage(err, "[relay] error")
+	}
+
+	logger.Log().Debugf(
+		"[relay] sent message to %s from %s via %s:%d",
+		strings.Join(to, ", "), from, config.SMTPRelayConfig.Host, config.SMTPRelayConfig.Port,
+	)
 
 	return nil
 }

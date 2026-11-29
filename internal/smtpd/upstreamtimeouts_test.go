@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/axllent/mailpit/config"
+	"github.com/axllent/mailpit/internal/storage"
 )
 
 // withUpstreamTimeouts sets the time limits for relaying and forwarding for the length of the test.
@@ -174,4 +175,39 @@ func TestUpstreamSlowServerIsWaitedFor(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A slow upstream used to hold the SMTP session open before the message was
+// stored. The message now gets its local result first and is relayed separately.
+func TestSMTPDoesNotWaitForUpstream(t *testing.T) {
+	withUpstreamTimeouts(t, time.Second, time.Second)
+	host, port := upstream(t, 100*time.Millisecond, false)
+
+	origRelay, origRelayAll := config.SMTPRelayConfig, config.SMTPRelayAll
+	t.Cleanup(func() {
+		config.SMTPRelayConfig, config.SMTPRelayAll = origRelay, origRelayAll
+	})
+	config.SMTPRelayConfig = config.SMTPRelayConfigStruct{Host: host, Port: port}
+	config.SMTPRelayAll = true
+
+	conn := newConn(t, &Server{MsgIDHandler: SaveToDatabase})
+	defer func() { _ = conn.Close() }()
+
+	cmdCode(t, conn, "EHLO host.example.com", "250")
+	cmdCode(t, conn, "MAIL FROM:<a@b.test>", "250")
+	cmdCode(t, conn, "RCPT TO:<c@d.test>", "250")
+	cmdCode(t, conn, "DATA", "354")
+
+	before := storage.CountTotal()
+	start := time.Now()
+	cmdCode(t, conn, "Message-ID: <relay-wait@example.test>\r\nFrom: a@b.test\r\nTo: c@d.test\r\nSubject: relay\r\n\r\nbody\r\n.", "250")
+
+	if took := time.Since(start); took > time.Second {
+		t.Errorf("the SMTP response took %v, the upstream takes 500ms", took)
+	}
+	if storage.CountTotal() != before+1 {
+		t.Error("the message was not stored despite the upstream being slow")
+	}
+
+	waitForDelivery(t, "relay:relay-wait@example.test")
 }

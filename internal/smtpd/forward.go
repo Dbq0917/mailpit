@@ -31,6 +31,20 @@ func autoForwardMessage(from string, data *[]byte) error {
 	return nil
 }
 
+// autoForwardTargets returns the configured forwarding recipients.
+func autoForwardTargets() []string {
+	if config.SMTPForwardConfig.Host == "" {
+		return nil
+	}
+
+	to := []string{}
+	for addr := range strings.SplitSeq(config.SMTPForwardConfig.To, ",") {
+		to = append(to, addr)
+	}
+
+	return to
+}
+
 func createForwardingSMTPClient(config config.SMTPForwardConfigStruct, addr string) (*smtp.Client, error) {
 	if config.TLS {
 		tlsConf := &tls.Config{ServerName: config.Host} // #nosec
@@ -82,6 +96,11 @@ func createForwardingSMTPClient(config config.SMTPForwardConfigStruct, addr stri
 
 // Forward will connect to a pre-configured SMTP server and send a message to one or more recipients.
 func forward(from string, msg []byte) error {
+	return forwardTo(from, autoForwardTargets(), msg)
+}
+
+// forwardTo sends a message to the given recipients through the configured forwarding server.
+func forwardTo(from string, to []string, msg []byte) error {
 	addr := fmt.Sprintf("%s:%d", config.SMTPForwardConfig.Host, config.SMTPForwardConfig.Port)
 
 	c, err := createForwardingSMTPClient(config.SMTPForwardConfig, addr)
@@ -133,9 +152,7 @@ func forward(from string, msg []byte) error {
 		return fmt.Errorf("error response to MAIL command: %s", err.Error())
 	}
 
-	to := strings.SplitSeq(config.SMTPForwardConfig.To, ",")
-
-	for addr := range to {
+	for _, addr := range to {
 		if err = c.Rcpt(addr); err != nil {
 			logger.Log().Warnf("error response to RCPT command for %s: %s", addr, err.Error())
 			if config.SMTPForwardConfig.ForwardSMTPErrors {

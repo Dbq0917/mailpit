@@ -2,6 +2,7 @@ package smtpd
 
 import (
 	"bufio"
+	"errors"
 	"net"
 	"reflect"
 	"regexp"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/axllent/mailpit/config"
+	"github.com/axllent/mailpit/internal/storage"
 )
 
 // rcptUpstream is an SMTP server which accepts one message and reports the RCPT TO arguments it was sent.
@@ -149,6 +151,94 @@ func TestAutoRelayRecipientForms(t *testing.T) {
 				t.Fatal("relay server did not receive a message")
 			}
 		})
+	}
+}
+
+// An upstream copy must not be sent until the local message has been stored. If
+// storage answers with a temporary failure, the client retries and only that
+// retry is stored and relayed, rather than every attempt reaching the recipient.
+func TestAutoRelayOnlyAfterStorage(t *testing.T) {
+	host, port, ch := rcptUpstream(t)
+
+	origRelay, origRelayAll := config.SMTPRelayConfig, config.SMTPRelayAll
+	origStore := storeMessage
+	t.Cleanup(func() {
+		config.SMTPRelayConfig, config.SMTPRelayAll = origRelay, origRelayAll
+		storeMessage = origStore
+	})
+
+	config.SMTPRelayConfig = config.SMTPRelayConfigStruct{Host: host, Port: port}
+	config.SMTPRelayAll = true
+	storeMessage = func(_ *[]byte, _ *string, _ []storage.Delivery) (string, error) {
+		return "", errors.New("451 4.3.2 Too many large messages are being processed, please try again later")
+	}
+
+	msg := "Message-ID: <relay-after-storage@example.test>\r\nFrom: a@b.test\r\nTo: c@d.test\r\nSubject: relay after storage\r\n\r\nbody\r\n"
+
+	before := storage.CountTotal()
+	id, err := save(t, msg)
+	if err == nil || !strings.HasPrefix(err.Error(), "451 4.3.2 ") || id != "" {
+		t.Fatalf("id %q, error %v", id, err)
+	}
+	if storage.CountTotal() != before {
+		t.Error("the message was stored")
+	}
+
+	select {
+	case got := <-ch:
+		t.Fatalf("relayed before storage succeeded to %v", got)
+	case <-time.After(300 * time.Millisecond):
+	}
+
+	storeMessage = origStore
+
+	id, err = save(t, msg)
+	if err != nil || id == "" {
+		t.Fatalf("retry: id %q, error %v", id, err)
+	}
+	if storage.CountTotal() != before+1 {
+		t.Error("the retried message was not stored")
+	}
+
+	select {
+	case got := <-ch:
+		if !reflect.DeepEqual(got, []string{"<c@d.test>"}) {
+			t.Errorf("RCPT TO = %v", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the stored message was not relayed")
+	}
+
+	waitForDelivery(t, "relay:relay-after-storage@example.test")
+}
+
+// waitForDelivery waits until no delivery with the prefix is pending, so a test
+// does not restore the configuration while the worker is still using it.
+func waitForDelivery(t *testing.T, prefix string) {
+	t.Helper()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		pending, err := storage.PendingDeliveries(time.Now().Add(time.Hour), 1000)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		found := false
+		for _, delivery := range pending {
+			if strings.HasPrefix(delivery.IdempotencyKey, prefix) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("delivery %q did not finish", prefix)
+		}
+
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 
