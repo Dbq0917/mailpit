@@ -143,6 +143,15 @@ export default {
 				});
 		},
 
+		// Fetch the mutation events missed while a websocket was disconnected.
+		// This is a lightweight replay (IDs and summaries), not a full mailbox
+		// reload, so a reconnecting tab catches up even with thousands of mails.
+		resyncEvents(afterSeq) {
+			return axios.get(this.resolve("/api/events/resync"), {
+				params: { after: afterSeq },
+			});
+		},
+
 		/**
 		 * Axios POST request
 		 *

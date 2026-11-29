@@ -15,13 +15,14 @@ export default {
 			pagination,
 			mailbox,
 			toastMessage: false,
-			reconnectRefresh: false,
 			socketURI: false,
 			socketLastConnection: 0, // timestamp to track reconnection times & avoid reloading mailbox on short disconnections
 			socketBreaks: 0, // to track sockets that continually connect & disconnect, reset every 15s
 			pauseNotifications: false, // prevent spamming
 			version: false,
 			clientErrors: [], // errors received via websocket
+			lastSeq: 0, // sequence number of the last mutation event applied to this tab
+			resyncing: false, // a reconnect catch-up request is in flight
 		};
 	},
 
@@ -56,44 +57,16 @@ export default {
 					return;
 				}
 
-				// new messages
-				if (response.Type === "new" && response.Data) {
-					this.eventBus.emit("new", response.Data);
+				// Non-mutation events (stats/error) echo the current sequence and
+				// are passed through untouched. Mutation events are numbered and
+				// go through applyEvent, which dedupes by sequence and triggers a
+				// catch-up when a gap is detected.
+				if (this.isMutation(response.Type)) {
+					this.applyEvent(response);
+					return;
+				}
 
-					for (const i in response.Data.Tags) {
-						if (
-							mailbox.tags.findIndex((e) => {
-								return e.toLowerCase() === response.Data.Tags[i].toLowerCase();
-							}) < 0
-						) {
-							mailbox.tags.push(response.Data.Tags[i]);
-							mailbox.tags.sort((a, b) => {
-								return a.toLowerCase().localeCompare(b.toLowerCase());
-							});
-						}
-					}
-
-					// send notifications
-					if (!this.pauseNotifications) {
-						this.pauseNotifications = true;
-						const from = response.Data.From !== null ? response.Data.From.Address : "[unknown]";
-						const subject = String(response.Data.Subject ?? "").substring(0, 100);
-						this.browserNotify("New mail from: " + from, subject, response.Data.ID);
-						this.setMessageToast(response.Data);
-						// delay notifications by 2s
-						window.setTimeout(() => {
-							this.pauseNotifications = false;
-						}, 2000);
-					}
-				} else if (response.Type === "prune") {
-					// messages have been deleted, reload messages to adjust
-					window.scrollInPlace = true;
-					mailbox.refresh = true; // trigger refresh
-					window.setTimeout(() => {
-						mailbox.refresh = false;
-					}, 500);
-					this.eventBus.emit("prune");
-				} else if (response.Type === "stats" && response.Data) {
+				if (response.Type === "stats" && response.Data) {
 					// refresh mailbox stats
 					mailbox.total = response.Data.Total;
 					mailbox.unread = response.Data.Unread;
@@ -102,15 +75,6 @@ export default {
 					if (this.version !== response.Data.Version) {
 						location.reload();
 					}
-				} else if (response.Type === "delete" && response.Data) {
-					// broadcast for components
-					this.eventBus.emit("delete", response.Data);
-				} else if (response.Type === "update" && response.Data) {
-					// broadcast for components
-					this.eventBus.emit("update", response.Data);
-				} else if (response.Type === "truncate") {
-					// broadcast for components
-					this.eventBus.emit("truncate");
 				} else if (response.Type === "error") {
 					// broadcast for components
 					this.addClientError(response.Data);
@@ -120,13 +84,11 @@ export default {
 			ws.onopen = () => {
 				mailbox.connected = true;
 				this.socketLastConnection = Date.now();
-				if (this.reconnectRefresh) {
-					this.reconnectRefresh = false;
-					mailbox.refresh = true; // trigger refresh
-					window.setTimeout(() => {
-						mailbox.refresh = false;
-					}, 500);
-				}
+				// On every (re)connection, reconcile against the server. A fresh
+				// tab starts at sequence 0 and gets an empty replay; a tab whose
+				// socket dropped replays only what it missed, without reloading
+				// the whole mailbox.
+				this.catchUp(this.lastSeq);
 			};
 
 			ws.onclose = () => {
@@ -150,13 +112,6 @@ export default {
 					console.log("Unstable websocket connection, disabling websocket support");
 					return;
 				}
-				if (Date.now() - this.socketLastConnection > 5000) {
-					// only refresh mailbox if the last successful connection was broken for > 5 seconds
-					this.reconnectRefresh = true;
-				} else {
-					this.reconnectRefresh = false;
-				}
-
 				setTimeout(() => {
 					this.connect(); // reconnect
 				}, 1000);
@@ -165,6 +120,150 @@ export default {
 			ws.onerror = function () {
 				ws.close();
 			};
+		},
+
+		// Mutation events are the ones which change mailbox contents and consume a
+		// server-side sequence number.
+		isMutation(type) {
+			return ["new", "update", "delete", "truncate", "prune"].includes(type);
+		},
+
+		// applyEvent handles one mutation frame, whether it arrived live or via a
+		// reconnect replay. It dedupes by sequence and kicks off a catch-up when
+		// the sequence jumps (events were missed while the socket was down).
+		applyEvent(event) {
+			const seq = typeof event.Seq === "number" ? event.Seq : 0;
+
+			if (seq > 0 && seq <= this.lastSeq) {
+				// already applied via an earlier frame or replay
+				return;
+			}
+
+			if (seq > this.lastSeq + 1 && !this.resyncing) {
+				this.catchUp(this.lastSeq);
+			}
+
+			switch (event.Type) {
+				case "new":
+					this.handleNewMessage(event.Data);
+					break;
+				case "delete":
+					this.applyDelete(event.Data);
+					break;
+				case "update":
+					this.applyUpdate(event.Data);
+					break;
+				case "truncate":
+					this.eventBus.emit("truncate");
+					break;
+				case "prune":
+					// background auto-pruning carries no ID list, so the view
+					// must reload; user deletions use batched "delete" frames
+					window.scrollInPlace = true;
+					mailbox.refresh = true;
+					window.setTimeout(() => {
+						mailbox.refresh = false;
+					}, 500);
+					this.eventBus.emit("prune");
+					break;
+				default:
+					break;
+			}
+
+			this.advanceSeq(seq);
+		},
+
+		// handleNewMessage adds the message to the live list, keeps the tag list
+		// complete and fires the optional browser notification.
+		handleNewMessage(data) {
+			if (!data) {
+				return;
+			}
+
+			this.eventBus.emit("new", data);
+
+			for (const i in data.Tags) {
+				if (
+					mailbox.tags.findIndex((e) => {
+						return e.toLowerCase() === data.Tags[i].toLowerCase();
+					}) < 0
+				) {
+					mailbox.tags.push(data.Tags[i]);
+					mailbox.tags.sort((a, b) => {
+						return a.toLowerCase().localeCompare(b.toLowerCase());
+					});
+				}
+			}
+
+			// send notifications
+			if (!this.pauseNotifications) {
+				this.pauseNotifications = true;
+				const from = data.From !== null ? data.From.Address : "[unknown]";
+				const subject = String(data.Subject ?? "").substring(0, 100);
+				this.browserNotify("New mail from: " + from, subject, data.ID);
+				this.setMessageToast(data);
+				// delay notifications by 2s
+				window.setTimeout(() => {
+					this.pauseNotifications = false;
+				}, 2000);
+			}
+		},
+
+		advanceSeq(seq) {
+			if (typeof seq === "number" && seq > this.lastSeq) {
+				this.lastSeq = seq;
+			}
+		},
+
+		// apply a batched deletion frame ({IDs: [...]}) one ID at a time so the
+		// existing per-message view handlers stay unchanged
+		applyDelete(data) {
+			const ids = Array.isArray(data?.IDs) ? data.IDs : data?.ID ? [data.ID] : [];
+			ids.forEach((id) => this.eventBus.emit("delete", { ID: id }));
+		},
+
+		// apply an update frame ({Updates: [...]}) entry by entry
+		applyUpdate(data) {
+			const updates = Array.isArray(data?.Updates) ? data.Updates : data?.ID ? [data] : [];
+			updates.forEach((entry) => this.eventBus.emit("update", entry));
+		},
+
+		// catchUp fetches mutation events published after the given sequence and
+		// replays them in order. When the gap has aged out of the server's replay
+		// buffer the tab does a single full refresh instead of guessing.
+		catchUp(afterSeq) {
+			if (this.resyncing) {
+				return;
+			}
+			this.resyncing = true;
+
+			this.resyncEvents(afterSeq)
+				.then((response) => {
+					const result = response.data;
+
+					if (result.FullResync) {
+						// the missed events are no longer available server-side
+						mailbox.refresh = true;
+						window.setTimeout(() => {
+							mailbox.refresh = false;
+						}, 500);
+						this.lastSeq = result.LatestSeq;
+						return;
+					}
+
+					(result.Events || []).forEach((event) => {
+						// applyEvent dedupes by sequence and orders the work
+						this.applyEvent(event);
+					});
+
+					this.advanceSeq(result.LatestSeq);
+				})
+				.catch(() => {
+					// leave lastSeq untouched: the next reconnect retries the catch-up
+				})
+				.then(() => {
+					this.resyncing = false;
+				});
 		},
 
 		socketBreakReset() {

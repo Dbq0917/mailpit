@@ -648,11 +648,8 @@ func setReadStatus(ids []string, read bool) error {
 
 	for _, id := range changed {
 		logger.Log().Debugf("[db] marked message %s as %s", id, status)
-		websockets.Broadcast("update", struct {
-			ID   string
-			Read bool
-		}{ID: id, Read: read})
 	}
+	BroadcastReadStatus(changed, read)
 
 	BroadcastMailboxStats()
 
@@ -795,16 +792,12 @@ func DeleteMessages(ids []string) error {
 
 	BroadcastMailboxStats()
 
-	// broadcast individual message deletions
+	// broadcast the deletions as batched frames so a bulk operation produces a
+	// bounded number of events regardless of how many messages were removed
 	for _, id := range toDelete {
 		invalidateEnvelopeCache(id)
-
-		d := struct {
-			ID string
-		}{ID: id}
-
-		websockets.Broadcast("delete", d)
 	}
+	BroadcastDeletions(toDelete)
 
 	return nil
 }

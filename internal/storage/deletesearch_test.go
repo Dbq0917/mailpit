@@ -18,7 +18,7 @@ var testHubOnce sync.Once
 
 // websocketEvents connects a client to a hub for the test, and returns a function which returns how many
 // events of each type it was sent.
-func websocketEvents(t *testing.T) func() map[string]int {
+func websocketEvents(t *testing.T) func() (map[string]int, map[string]bool) {
 	t.Helper()
 
 	// The hub is shared by every test, and made once: the goroutines which broadcast read it, so it is only
@@ -41,8 +41,9 @@ func websocketEvents(t *testing.T) func() map[string]int {
 	}
 
 	var (
-		mu     sync.Mutex
-		counts = map[string]int{}
+		mu        sync.Mutex
+		counts    = map[string]int{}
+		deletedID = map[string]bool{}
 	)
 
 	go func() {
@@ -51,10 +52,18 @@ func websocketEvents(t *testing.T) func() map[string]int {
 			if err != nil {
 				return
 			}
-			var m struct{ Type string }
+			var m struct {
+				Type string
+				Data struct {
+					IDs []string
+				}
+			}
 			if json.Unmarshal(b, &m) == nil {
 				mu.Lock()
 				counts[m.Type]++
+				for _, id := range m.Data.IDs {
+					deletedID[id] = true
+				}
 				mu.Unlock()
 			}
 		}
@@ -68,7 +77,7 @@ func websocketEvents(t *testing.T) func() map[string]int {
 	// the client is registered with the hub
 	time.Sleep(200 * time.Millisecond)
 
-	return func() map[string]int {
+	return func() (map[string]int, map[string]bool) {
 		// the events are sent from goroutines
 		time.Sleep(600 * time.Millisecond)
 
@@ -80,40 +89,56 @@ func websocketEvents(t *testing.T) func() map[string]int {
 			out[k] = v
 		}
 
-		return out
+		ids := map[string]bool{}
+		for id := range deletedID {
+			ids[id] = true
+		}
+
+		return out, ids
 	}
 }
 
-// The web UI is told which messages a search deleted. With more matches than one chunk of IDs only the IDs
-// of the last chunk were looked at, so 1,001 deleted messages were announced as one, and the other 1,000
-// stayed in the list.
+// The web UI is told which messages a search deleted as batched frames. A bulk delete must never fall back
+// to a "prune" full reload, and every deleted ID has to be present across the frames: the original bug left
+// the tail of a large deletion unannounced, so those messages stayed visible in other tabs until an F5.
 func TestDeleteSearchTellsTheWebUI(t *testing.T) {
 	setup("")
 
 	for _, tt := range []struct {
 		name         string
 		matches      int
-		deleteEvents int
-		pruneEvents  int
+		deleteFrames int
 	}{
-		{"control: a few are announced one by one", 150, 150, 0},
-		{"exploit: one more than a chunk of IDs", 1001, 0, 1},
-		{"exploit: two chunks with a short last one", 2100, 0, 1},
-		{"control: more than a chunk and a long last one", 1500, 0, 1},
+		{"a few fit in one batched frame", 150, 1},
+		{"one more than a frame of IDs", 1001, 3},
+		{"two frames with a short last one", 2100, 5},
+		{"more than a frame and a long last one", 1500, 3},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			_ = DeleteAllMessages()
-			seedMessages(t, tt.matches, true)
+			ids := seedMessages(t, tt.matches, true)
 
-			events := websocketEvents(t)
+			getEvents := websocketEvents(t)
 
 			if err := DeleteSearch("common", ""); err != nil {
 				t.Fatal(err)
 			}
 
-			got := events()
-			if got["delete"] != tt.deleteEvents || got["prune"] != tt.pruneEvents {
-				t.Errorf("%d matches: %d delete and %d prune events, want %d and %d", tt.matches, got["delete"], got["prune"], tt.deleteEvents, tt.pruneEvents)
+			got, deletedIDs := getEvents()
+			if got["delete"] != tt.deleteFrames {
+				t.Errorf("%d matches: %d delete frames, want %d", tt.matches, got["delete"], tt.deleteFrames)
+			}
+			if got["prune"] != 0 {
+				t.Errorf("%d matches: %d prune events, want 0 (bulk deletes never force a full reload)", tt.matches, got["prune"])
+			}
+			// every deleted message must be announced, none may be silently dropped
+			if len(deletedIDs) != tt.matches {
+				t.Errorf("%d matches: %d distinct IDs announced, want %d", tt.matches, len(deletedIDs), tt.matches)
+			}
+			for _, id := range ids {
+				if !deletedIDs[id] {
+					t.Errorf("deleted message %s was not announced to the web UI", id)
+				}
 			}
 			if CountTotal() != 0 {
 				t.Errorf("%d messages are left", CountTotal())

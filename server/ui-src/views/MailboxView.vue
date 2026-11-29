@@ -145,23 +145,24 @@ export default {
 
 		// handler for websocket message deletion
 		handleWSDelete(data) {
-			let removed = 0;
-			for (let x = 0; x < this.mailbox.messages.length; x++) {
-				if (this.mailbox.messages[x].ID === data.ID) {
-					// remove message from the list
-					this.mailbox.messages.splice(x, 1);
-					removed++;
-					continue;
-				}
-			}
-
-			if (!removed || this.delayedRefresh) {
-				// nothing changed on this screen, or a refresh is queued,
-				// don't refresh
+			const index = this.mailbox.messages.findIndex((m) => m.ID === data.ID);
+			if (index < 0) {
+				// not on this page, nothing to reconcile here
 				return;
 			}
 
-			// delayedRefresh prevents unnecessary reloads when multiple messages are deleted
+			// remove the message from the visible list immediately. The handler
+			// runs once per deleted ID (a bulk delete arrives as many IDs over a
+			// few frames), and the backfill reload is scheduled at most once for
+			// the whole operation.
+			this.mailbox.messages.splice(index, 1);
+
+			if (this.delayedRefresh) {
+				return;
+			}
+
+			// delayedRefresh collapses a burst of deletions into one backfill
+			// reload, so the page never issues a request per deleted message
 			this.delayedRefresh = true;
 
 			window.setTimeout(() => {

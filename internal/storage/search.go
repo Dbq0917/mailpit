@@ -15,7 +15,6 @@ import (
 	"github.com/araddon/dateparse"
 	"github.com/axllent/mailpit/internal/logger"
 	"github.com/axllent/mailpit/internal/tools"
-	"github.com/axllent/mailpit/server/websockets"
 	"github.com/leporo/sqlf"
 )
 
@@ -246,17 +245,9 @@ func DeleteSearch(search, timezone string) error {
 
 		dbLastAction.touch()
 
-		// broadcast changes
-		if total > 200 {
-			websockets.Broadcast("prune", nil)
-		} else {
-			for _, id := range ids {
-				d := struct {
-					ID string
-				}{ID: id}
-				websockets.Broadcast("delete", d)
-			}
-		}
+		// broadcast every deletion as batched frames; large result sets no
+		// longer force clients into a full mailbox reload via "prune"
+		BroadcastDeletions(ids)
 
 		for _, id := range ids {
 			invalidateEnvelopeCache(id)

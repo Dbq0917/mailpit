@@ -2,6 +2,11 @@
 
 Notable changes to Mailpit will be documented in this file.
 
+## [Unreleased]
+
+### Fix
+- Bulk deletions and bulk read/unread no longer emit one websocket frame per message, which could overflow a busy tab's send queue and leave it showing messages already removed from the database. Changes are now sent as batched frames carrying every affected ID, each event has a monotonic sequence number, and a reconnecting tab replays the missed events from a server-side ring via `GET /api/events/resync` instead of reloading the whole mailbox. A gap older than the ring still falls back to one full refresh.
+
 ## [v1.34.0]
 
 ### Chore

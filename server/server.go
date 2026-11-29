@@ -251,6 +251,7 @@ func apiRoutes() *http.ServeMux {
 
 	// web UI websocket
 	r.HandleFunc("GET "+config.Webroot+"api/events", middleWareFunc(apiWebsocket))
+	r.HandleFunc("GET "+config.Webroot+"api/events/resync", middleWareFunc(apiEventsResync))
 
 	// return blank 200 response for OPTIONS requests for CORS
 	r.Handle("OPTIONS "+config.Webroot+"api/v1/", middleWareFunc(apiv1.GetOptions))
@@ -451,6 +452,13 @@ func viewHandler(w http.ResponseWriter, r *http.Request) {
 func apiWebsocket(w http.ResponseWriter, r *http.Request) {
 	websockets.ServeWs(websockets.MessageHub, w, r)
 	storage.BroadcastMailboxStats()
+}
+
+// apiEventsResync returns the mutation events a reconnecting UI tab missed
+// while its websocket was down, or signals a full resync when the gap is too
+// old to be reconstructed.
+func apiEventsResync(w http.ResponseWriter, r *http.Request) {
+	websockets.ServeResync(websockets.MessageHub, w, r)
 }
 
 // licenseInfo returns structured license information for Mailpit and its third-party dependencies.

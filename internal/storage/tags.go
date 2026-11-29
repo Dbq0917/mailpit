@@ -111,7 +111,7 @@ func SetMessageTags(id string, tags []string) ([]string, error) {
 		Tags []string
 	}{ID: id, Tags: applyTags}
 
-	websockets.Broadcast("update", d)
+	websockets.Broadcast("update", updateEnvelope{Updates: []any{d}})
 
 	return tagNames, nil
 }

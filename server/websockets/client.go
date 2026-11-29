@@ -6,6 +6,7 @@ package websockets
 
 import (
 	"net/http"
+	"sync/atomic"
 	"time"
 
 	"github.com/axllent/mailpit/config"
@@ -30,6 +31,15 @@ const (
 	// Without a limit a client can send a message of any size, which is read (and decompressed, if the connection
 	// is compressed, where a few kilobytes can be a gigabyte) to be thrown away.
 	maxClientMessageSize = 512
+
+	// sendBufferSize is the per-connection outbound queue. It is deliberately
+	// larger than the bursts a single operation produces (bulk deletes are sent
+	// as a few batched frames): a tab which is briefly busy (background tab,
+	// modal open) drains the queue instead of being disconnected and losing
+	// events. If it ever fills, the client is closed and catches up from the
+	// replay ring on reconnect, so delivery is still complete rather than
+	// silently partial.
+	sendBufferSize = 2048
 )
 
 var (
@@ -68,6 +78,40 @@ type Client struct {
 
 	// Buffered channel of outbound messages.
 	send chan *websocket.PreparedMessage
+
+	// closed is set once the outbound channel has been closed, so concurrent
+	// overflow handling never closes it twice.
+	closed atomic.Bool
+}
+
+// enqueue hands a prepared frame to the client's write pump. It returns false
+// when the outbound queue is full; the caller then disconnects the client
+// because it cannot keep up with the mailbox's event rate.
+func (c *Client) enqueue(msg *websocket.PreparedMessage) bool {
+	if c.closed.Load() {
+		return false
+	}
+
+	select {
+	case c.send <- msg:
+		return true
+	default:
+		return false
+	}
+}
+
+// disconnect tears down the slow client's connection. The write pump's
+// unregister on exit removes it from the hub.
+func (c *Client) disconnect() {
+	_ = c.conn.Close()
+}
+
+// closeSend closes the outbound channel once, guarded against the hub and the
+// write pump both reaching the cleanup path.
+func (c *Client) closeSend() {
+	if c.closed.CompareAndSwap(false, true) {
+		close(c.send)
+	}
 }
 
 // ReadPump is used here solely to monitor the connection, not to actually receive messages.
@@ -124,18 +168,8 @@ func (c *Client) writePump() {
 
 // ServeWs handles websocket requests from the peer.
 func ServeWs(hub *Hub, w http.ResponseWriter, r *http.Request) {
-	if auth.UICredentials != nil {
-		user, pass, ok := r.BasicAuth()
-
-		if !ok {
-			basicAuthResponse(w)
-			return
-		}
-
-		if !auth.UICredentials.Match(user, pass) {
-			basicAuthResponse(w)
-			return
-		}
+	if !checkUICredentials(w, r) {
+		return
 	}
 
 	conn, err := upgrader.Upgrade(w, r, nil)
@@ -146,12 +180,29 @@ func ServeWs(hub *Hub, w http.ResponseWriter, r *http.Request) {
 
 	conn.SetReadLimit(maxClientMessageSize)
 
-	client := &Client{hub: hub, conn: conn, send: make(chan *websocket.PreparedMessage, 256)}
+	client := &Client{hub: hub, conn: conn, send: make(chan *websocket.PreparedMessage, sendBufferSize)}
 	client.hub.register <- client
 
 	// Allow collection of memory referenced by the caller by doing all work in new goroutines.
 	go client.readPump()
 	go client.writePump()
+}
+
+// checkUICredentials enforces the optional basic auth shared by the websocket
+// and the reconnect resync endpoint. It writes the challenge itself and
+// returns false when the request must not proceed.
+func checkUICredentials(w http.ResponseWriter, r *http.Request) bool {
+	if auth.UICredentials == nil {
+		return true
+	}
+
+	user, pass, ok := r.BasicAuth()
+	if !ok || !auth.UICredentials.Match(user, pass) {
+		basicAuthResponse(w)
+		return false
+	}
+
+	return true
 }
 
 // BasicAuthResponse returns an basic auth response to the browser
