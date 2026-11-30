@@ -847,7 +847,7 @@ func DeleteAllMessages() error {
 	elapsed := time.Since(start)
 	logger.Log().Debugf("[db] deleted %d messages in %s", total, elapsed)
 
-	vacuumDb()
+	reclaimDeletedSpace()
 
 	dbLastAction.touch()
 	if err := SettingPut("DeletedSize", "0"); err != nil {

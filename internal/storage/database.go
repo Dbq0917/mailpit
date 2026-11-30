@@ -206,6 +206,12 @@ func InitDB() error {
 		if err != nil {
 			return err
 		}
+
+		// switch to incremental auto-vacuum so deleted space is reclaimed in bounded batches while
+		// the database keeps being written to, rather than rewriting the whole file with VACUUM
+		if err := configureIncrementalAutoVacuum(); err != nil {
+			return err
+		}
 	}
 
 	// create tables if necessary & apply migrations

@@ -43,6 +43,7 @@ func setup(tenantID string) {
 		logger.NoLogging = true
 	}
 	config.MaxMessages = 0
+	config.DisableAutoVACUUM = false
 	config.Database = os.Getenv("MP_DATABASE")
 	if config.Database == "" {
 		config.Database = testDatabase

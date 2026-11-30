@@ -50,20 +50,6 @@ func getDeletedSize() uint64 {
 	return uint64(result.Float64)
 }
 
-// The total raw non-compressed messages size in bytes of all messages in the database
-func totalMessagesSize() uint64 {
-	var result sql.NullFloat64
-	err := sqlf.From(tenant("mailbox")).
-		Select("SUM(Size)").To(&result).
-		QueryAndClose(context.TODO(), db, func(_ *sql.Rows) {})
-	if err != nil {
-		logger.Log().Errorf("[db] %s", err.Error())
-		return 0
-	}
-
-	return uint64(result.Float64)
-}
-
 // AddDeletedSize will add the value to the DeletedSize setting
 func addDeletedSize(v uint64) {
 	if _, err := db.Exec(`INSERT OR IGNORE INTO `+tenant("settings")+` (Key, Value) VALUES(?, ?)`, "DeletedSize", 0); err != nil {

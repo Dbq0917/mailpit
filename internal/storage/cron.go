@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"math"
 	"time"
 
@@ -10,6 +11,18 @@ import (
 	"github.com/axllent/mailpit/internal/logger"
 	"github.com/axllent/mailpit/server/websockets"
 	"github.com/leporo/sqlf"
+)
+
+const (
+	// minReclaimFreePages is the minimum number of freelist pages that must be pending before
+	// space is reclaimed, so a handful of small deletions does not trigger work every minute.
+	minReclaimFreePages = 64
+	// incrementalVacuumBatch is the number of freelist pages moved to the end of the database
+	// file in a single incremental_vacuum call.
+	incrementalVacuumBatch = 256
+	// incrementalVacuumMaxDuration bounds how long each minute's reclamation holds the single
+	// database connection, so the API stays responsive while messages keep arriving.
+	incrementalVacuumMaxDuration = 200 * time.Millisecond
 )
 
 // Database cron runs every minute
@@ -29,30 +42,140 @@ func dbCron(ctx context.Context) {
 		case <-time.After(60 * time.Second):
 		}
 
-		sinceLastDbAction := dbLastAction.since()
+		// prune first so the reclamation below can reuse the pages this frees
+		pruneMessages()
 
-		// only run the database has been idle for 5 minutes
-		if math.Floor(sinceLastDbAction.Minutes()) == 5 {
-			deletedSize := getDeletedSize()
+		// reclamation runs on every tick regardless of recent writes: the database is written to
+		// every minute, so an idle-based gate would never open
+		reclaimDeletedSpace()
+	}
+}
 
-			if deletedSize > 0 {
-				total := totalMessagesSize()
-				var deletedPercent float64
-				if total == 0 {
-					deletedPercent = 100
-				} else {
-					deletedPercent = float64(deletedSize * 100 / total)
-				}
-				// only vacuum the DB if at least 1% of mail storage size has been deleted
-				if !config.DisableAutoVACUUM && deletedPercent >= 1 {
-					logger.Log().Info("[db] auto-vacuuming database to reclaim space from deleted messages")
-					vacuumDb()
-				}
-			}
+// configureIncrementalAutoVacuum switches a SQLite database to incremental auto-vacuum mode. In this
+// mode deleted pages are tracked on a freelist and PRAGMA incremental_vacuum reclaims them in small
+// batches, so space can be returned while the database keeps being written to, instead of rewriting
+// the whole file with a full VACUUM.
+func configureIncrementalAutoVacuum() error {
+	if sqlDriver != "sqlite" || config.DisableAutoVACUUM {
+		return nil
+	}
+
+	mode, err := pragmaInt("PRAGMA auto_vacuum")
+	if err != nil {
+		return fmt.Errorf("read auto_vacuum: %w", err)
+	}
+
+	// 2 = INCREMENTAL; the mode is persistent, so this is a one-off conversion
+	if mode == 2 {
+		return nil
+	}
+
+	if _, err := db.Exec("PRAGMA auto_vacuum=INCREMENTAL"); err != nil {
+		return fmt.Errorf("enable incremental auto_vacuum: %w", err)
+	}
+
+	// the new mode only takes effect once the database is rebuilt. This one-off VACUUM runs during
+	// startup, before the HTTP and SMTP servers start accepting connections.
+	logger.Log().Info("[db] converting database to incremental auto-vacuum mode")
+
+	start := time.Now()
+	if _, err := db.Exec("VACUUM"); err != nil {
+		return fmt.Errorf("convert database to incremental auto_vacuum: %w", err)
+	}
+
+	logger.Log().Infof("[db] database converted to incremental auto-vacuum in %s", time.Since(start))
+
+	return nil
+}
+
+// pragmaInt returns the single integer value of a PRAGMA query.
+func pragmaInt(query string) (int64, error) {
+	var value int64
+	if err := db.QueryRow(query).Scan(&value); err != nil {
+		return 0, err
+	}
+
+	return value, nil
+}
+
+// reclaimDeletedSpace returns freelist pages to the operating system in bounded batches. It runs every
+// minute while the database is being written to: each run is time-boxed so the API is never blocked for
+// long, and pages left over are reclaimed on the following ticks. A PASSIVE checkpoint folds WAL frames
+// back into the database on every tick; once the freelist is fully drained a TRUNCATE checkpoint shrinks
+// the WAL file as well.
+func reclaimDeletedSpace() {
+	if sqlDriver != "sqlite" || config.DisableAutoVACUUM {
+		return
+	}
+
+	// a PASSIVE checkpoint does not wait for readers or writers, which keeps the WAL file converging
+	// while messages keep arriving
+	if !config.DisableWAL {
+		if _, err := db.Exec("PRAGMA wal_checkpoint(PASSIVE)"); err != nil {
+			logger.Log().Errorf("[db] WAL checkpoint: %s", err.Error())
+		}
+	}
+
+	freePages, err := pragmaInt("PRAGMA freelist_count")
+	if err != nil {
+		logger.Log().Errorf("[db] read freelist_count: %s", err.Error())
+		return
+	}
+
+	if freePages < minReclaimFreePages {
+		return
+	}
+
+	pageSize, err := pragmaInt("PRAGMA page_size")
+	if err != nil {
+		logger.Log().Errorf("[db] read page_size: %s", err.Error())
+		return
+	}
+
+	logger.Log().Infof("[db] reclaiming %d freelist page(s) (~%d bytes) from deleted messages", freePages, freePages*pageSize)
+
+	deadline := time.Now().Add(incrementalVacuumMaxDuration)
+	reclaimed := int64(0)
+
+	// once reclamation has started it continues until the freelist is empty across as many ticks as
+	// it takes, so a remainder below minReclaimFreePages cannot get stuck forever
+	for {
+		freePages, err = pragmaInt("PRAGMA freelist_count")
+		if err != nil {
+			logger.Log().Errorf("[db] read freelist_count: %s", err.Error())
+			return
 		}
 
-		pruneMessages()
+		if freePages == 0 {
+			break
+		}
+
+		if _, err := db.Exec(fmt.Sprintf("PRAGMA incremental_vacuum(%d)", incrementalVacuumBatch)); err != nil {
+			logger.Log().Errorf("[db] incremental_vacuum: %s", err.Error())
+			return
+		}
+
+		reclaimed += min(int64(incrementalVacuumBatch), freePages)
+
+		// hand the connection back so the API can be served; the next cron tick carries on
+		if time.Now().After(deadline) {
+			logger.Log().Debugf("[db] reclaimed %d freelist page(s) this run, continuing next minute", reclaimed)
+			return
+		}
 	}
+
+	// all reclaimable space is back in the file, so truncate the WAL file too
+	if !config.DisableWAL {
+		if _, err := db.Exec("PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
+			logger.Log().Errorf("[db] WAL truncate checkpoint: %s", err.Error())
+		}
+	}
+
+	if err := SettingPut("DeletedSize", "0"); err != nil {
+		logger.Log().Errorf("[db] %s", err.Error())
+	}
+
+	logger.Log().Infof("[db] reclaimed %d freelist page(s), database space fully recovered", reclaimed)
 }
 
 // PruneMessages will auto-delete the oldest messages if messages > config.MaxMessages.
@@ -189,43 +312,8 @@ func pruneMessages() {
 	logMessagesDeleted(len(ids))
 
 	if config.DemoMode {
-		vacuumDb()
+		reclaimDeletedSpace()
 	}
 
 	websockets.Broadcast("prune", nil)
-}
-
-// Vacuum the database to reclaim space from deleted messages
-func vacuumDb() {
-	if sqlDriver == "rqlite" {
-		// let rqlite handle vacuuming
-		return
-	}
-
-	start := time.Now()
-
-	// set WAL file checkpoint
-	if _, err := db.Exec("PRAGMA wal_checkpoint"); err != nil {
-		logger.Log().Errorf("[db] %s", err.Error())
-		return
-	}
-
-	// vacuum database
-	if _, err := db.Exec("VACUUM"); err != nil {
-		logger.Log().Errorf("[db] VACUUM: %s", err.Error())
-		return
-	}
-
-	// truncate WAL file
-	if _, err := db.Exec("PRAGMA wal_checkpoint(TRUNCATE)"); err != nil {
-		logger.Log().Errorf("[db] %s", err.Error())
-		return
-	}
-
-	if err := SettingPut("DeletedSize", "0"); err != nil {
-		logger.Log().Errorf("[db] %s", err.Error())
-	}
-
-	elapsed := time.Since(start)
-	logger.Log().Debugf("[db] vacuum completed in %s", elapsed)
 }

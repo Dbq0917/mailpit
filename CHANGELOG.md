@@ -24,6 +24,7 @@ Notable changes to Mailpit will be documented in this file.
 - Update Github Actions dependencies
 
 ### Fix
+- Reclaim deleted SQLite space with incremental auto-vacuum instead of only running a full VACUUM after 5 idle minutes, so space and the WAL file are returned while the database keeps being written to, without blocking the API
 - Make field searches case-insensitive for non-ASCII characters
 - Show the current UTC offset in the timezone setting ([#773](https://github.com/axllent/mailpit/issues/773))
 - Make dump paging and failure handling fail closed
